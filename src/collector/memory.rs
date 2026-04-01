@@ -14,6 +14,17 @@ pub struct MemoryData {
     pub swap_free_kb: u64,
     pub swap_used_kb: u64,
     pub swap_used_percent: f64,
+    pub slab_kb: u64,
+    pub sreclaimable_kb: u64,
+    pub sunreclaim_kb: u64,
+    pub active_file_kb: u64,
+    pub inactive_file_kb: u64,
+}
+
+#[derive(Clone)]
+pub struct SlabEntry {
+    pub name: String,
+    pub used_bytes: u64,
 }
 
 pub fn read() -> Result<MemoryData> {
@@ -34,6 +45,11 @@ pub fn read() -> Result<MemoryData> {
             "Cached:" => data.cached_kb = value,
             "SwapTotal:" => data.swap_total_kb = value,
             "SwapFree:" => data.swap_free_kb = value,
+            "Slab:" => data.slab_kb = value,
+            "SReclaimable:" => data.sreclaimable_kb = value,
+            "SUnreclaim:" => data.sunreclaim_kb = value,
+            "Active(file):" => data.active_file_kb = value,
+            "Inactive(file):" => data.inactive_file_kb = value,
             _ => {}
         }
     }
@@ -53,4 +69,29 @@ pub fn read() -> Result<MemoryData> {
     };
 
     Ok(data)
+}
+
+pub fn read_top_slabs() -> Vec<SlabEntry> {
+    let Ok(content) = fs::read_to_string("/proc/slabinfo") else {
+        return vec![];
+    };
+
+    let mut entries: Vec<SlabEntry> = content.lines()
+        .skip(2) // skip version header and column header lines
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 4 {
+                return None;
+            }
+            let name = parts[0].to_string();
+            let active_objs: u64 = parts[1].parse().ok()?;
+            let obj_size: u64 = parts[3].parse().ok()?;
+            let used_bytes = active_objs * obj_size;
+            Some(SlabEntry { name, used_bytes })
+        })
+        .collect();
+
+    entries.sort_by(|a, b| b.used_bytes.cmp(&a.used_bytes));
+    entries.truncate(20);
+    entries
 }

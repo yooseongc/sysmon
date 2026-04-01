@@ -16,16 +16,18 @@ pub enum SystemTab {
     Memory,
     Disk,
     Network,
+    Connections,
     Interrupts,
     KernelLog,
 }
 
 impl SystemTab {
-    pub const ALL: [SystemTab; 6] = [
+    pub const ALL: [SystemTab; 7] = [
         SystemTab::Cpu,
         SystemTab::Memory,
         SystemTab::Disk,
         SystemTab::Network,
+        SystemTab::Connections,
         SystemTab::Interrupts,
         SystemTab::KernelLog,
     ];
@@ -36,6 +38,7 @@ impl SystemTab {
             SystemTab::Memory => "Memory",
             SystemTab::Disk => "Disk I/O",
             SystemTab::Network => "Network",
+            SystemTab::Connections => "Connections",
             SystemTab::Interrupts => "IRQ",
             SystemTab::KernelLog => "Kernel Log",
         }
@@ -47,10 +50,33 @@ impl SystemTab {
             SystemTab::Memory => 1,
             SystemTab::Disk => 2,
             SystemTab::Network => 3,
-            SystemTab::Interrupts => 4,
-            SystemTab::KernelLog => 5,
+            SystemTab::Connections => 4,
+            SystemTab::Interrupts => 5,
+            SystemTab::KernelLog => 6,
         }
     }
+}
+
+#[derive(Clone)]
+pub struct ProcessEvent {
+    pub pid: u32,
+    pub name: String,
+    pub event_type: EventType,
+    pub age_secs: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum EventType {
+    Born,
+    Exited,
+}
+
+#[derive(Clone)]
+pub enum Alert {
+    CpuHigh(f64),
+    MemHigh(f64),
+    DiskUtilHigh(String, f64),
+    SwapHigh(f64),
 }
 
 const HISTORY_LEN: usize = 300; // 5 minutes at 1-second intervals
@@ -99,6 +125,30 @@ pub struct App {
     pub kernel_log_filter: String,
     pub kernel_log_filter_editing: bool,
 
+    // TCP connections (Connections tab)
+    pub tcp_connections: Vec<collector::tcp::TcpConnection>,
+    pub tcp_state_summary: collector::tcp::TcpStateSummary,
+    pub conn_scroll: usize,
+    pub conn_hscroll: usize,
+    pub conn_filter: String,
+    pub conn_filter_editing: bool,
+
+    // Memory extended
+    pub top_slabs: Vec<collector::memory::SlabEntry>,
+
+    // Process events (birth/death)
+    pub process_events: Vec<ProcessEvent>,
+    prev_pids: std::collections::HashSet<u32>,
+
+    // Alerts
+    pub active_alerts: Vec<Alert>,
+
+    // CPU tree view
+    pub cpu_show_tree: bool,
+
+    // TCP collection throttle
+    tcp_tick_counter: u32,
+
     // Process mode data
     pub processes: Vec<collector::process::ProcessData>,
     pub process_sort: ProcessSort,
@@ -112,6 +162,9 @@ pub struct App {
     prev_network: Option<Vec<collector::network::RawNetworkData>>,
     prev_process: Option<Vec<collector::process::RawProcessData>>,
     prev_interrupt: Option<collector::interrupts::RawInterruptData>,
+
+    // Tick counter for age tracking
+    tick_count: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,6 +215,25 @@ impl App {
             kernel_log_min_level: LogLevel::Debug,
             kernel_log_filter: String::new(),
             kernel_log_filter_editing: false,
+            // TCP connections
+            tcp_connections: vec![],
+            tcp_state_summary: collector::tcp::TcpStateSummary::default(),
+            conn_scroll: 0,
+            conn_hscroll: 0,
+            conn_filter: String::new(),
+            conn_filter_editing: false,
+            // Memory extended
+            top_slabs: vec![],
+            // Process events
+            process_events: vec![],
+            prev_pids: std::collections::HashSet::new(),
+            // Alerts
+            active_alerts: vec![],
+            // CPU tree view
+            cpu_show_tree: false,
+            // TCP throttle
+            tcp_tick_counter: 0,
+            // Process mode
             processes: vec![],
             process_sort: ProcessSort::Cpu,
             process_selected: 0,
@@ -172,6 +244,7 @@ impl App {
             prev_network: None,
             prev_process: None,
             prev_interrupt: None,
+            tick_count: 0,
         }
     }
 
@@ -183,6 +256,8 @@ impl App {
     }
 
     async fn collect_system(&mut self) -> Result<()> {
+        self.tick_count += 1;
+
         // CPU
         let raw_cpu = collector::cpu::read_raw()?;
         if let Some(prev) = &self.prev_cpu {
@@ -210,6 +285,9 @@ impl App {
         if self.memory_history.len() > HISTORY_LEN {
             self.memory_history.remove(0);
         }
+
+        // Top slabs
+        self.top_slabs = collector::memory::read_top_slabs();
 
         // Disk
         let raw_disk = collector::disk::read_raw()?;
@@ -285,6 +363,71 @@ impl App {
         if let Some(prev) = &self.prev_process {
             let mut all_procs = collector::process::calculate(prev, &raw_proc, self.interval_secs);
 
+            // Build pid→name map for TCP and process events
+            let pid_name_map: std::collections::HashMap<u32, String> = all_procs
+                .iter()
+                .map(|p| (p.pid, p.name.clone()))
+                .collect();
+
+            // Current PID set for process events
+            let current_pids: std::collections::HashSet<u32> = all_procs
+                .iter()
+                .map(|p| p.pid)
+                .collect();
+
+            // Process events: born and exited
+            if !self.prev_pids.is_empty() {
+                // New PIDs = born
+                for &pid in &current_pids {
+                    if !self.prev_pids.contains(&pid) {
+                        let name = pid_name_map.get(&pid).cloned().unwrap_or_default();
+                        self.process_events.push(ProcessEvent {
+                            pid,
+                            name,
+                            event_type: EventType::Born,
+                            age_secs: 0,
+                        });
+                    }
+                }
+                // Missing PIDs = exited
+                for &pid in &self.prev_pids {
+                    if !current_pids.contains(&pid) {
+                        // We don't have the name anymore, try from previous top procs
+                        let name = self.cpu_top_procs.iter()
+                            .chain(self.mem_top_procs.iter())
+                            .find(|p| p.pid == pid)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("pid{}", pid));
+                        self.process_events.push(ProcessEvent {
+                            pid,
+                            name,
+                            event_type: EventType::Exited,
+                            age_secs: 0,
+                        });
+                    }
+                }
+                // Age existing events
+                for ev in &mut self.process_events {
+                    ev.age_secs += 1;
+                }
+                // Keep last 50
+                if self.process_events.len() > 50 {
+                    let drain_count = self.process_events.len() - 50;
+                    self.process_events.drain(0..drain_count);
+                }
+            }
+            self.prev_pids = current_pids;
+
+            // TCP connections: collect every 5 ticks
+            self.tcp_tick_counter += 1;
+            if self.tcp_tick_counter >= 5 {
+                self.tcp_tick_counter = 0;
+                if let Ok((conns, summary)) = collector::tcp::read() {
+                    self.tcp_connections = conns;
+                    self.tcp_state_summary = summary;
+                }
+            }
+
             // Top 100 by CPU — sort, take top 100, then re-sort remainder for memory
             all_procs.sort_by(|a, b| {
                 b.cpu_percent.partial_cmp(&a.cpu_percent).unwrap_or(std::cmp::Ordering::Equal)
@@ -297,15 +440,36 @@ impl App {
             all_procs.truncate(100);
             self.mem_top_procs = all_procs;
 
-            // Populate VMA counts only for top 100 procs
+            // Populate VMA counts, cmdline, and swap_kb for top procs
             for p in &mut self.cpu_top_procs {
                 p.vma_count = collector::process::read_vma_count(p.pid);
+                p.cmdline = collector::process::read_cmdline(p.pid);
+                p.swap_kb = collector::process::read_process_swap(p.pid);
             }
             for p in &mut self.mem_top_procs {
                 p.vma_count = collector::process::read_vma_count(p.pid);
+                p.cmdline = collector::process::read_cmdline(p.pid);
+                p.swap_kb = collector::process::read_process_swap(p.pid);
             }
         }
         self.prev_process = Some(raw_proc);
+
+        // Alerts
+        self.active_alerts.clear();
+        if self.cpu_data.total_usage > 90.0 {
+            self.active_alerts.push(Alert::CpuHigh(self.cpu_data.total_usage));
+        }
+        if self.memory_data.used_percent > 90.0 {
+            self.active_alerts.push(Alert::MemHigh(self.memory_data.used_percent));
+        }
+        for d in &self.disk_data {
+            if d.io_util_percent > 90.0 {
+                self.active_alerts.push(Alert::DiskUtilHigh(d.name.clone(), d.io_util_percent));
+            }
+        }
+        if self.memory_data.swap_used_percent > 80.0 {
+            self.active_alerts.push(Alert::SwapHigh(self.memory_data.swap_used_percent));
+        }
 
         Ok(())
     }
@@ -316,7 +480,8 @@ impl App {
             self.processes = collector::process::calculate(prev, &raw, self.interval_secs);
 
             // Filter by name if process mode with name filter
-            if let MonitorMode::Process { name: Some(ref name), .. } = self.mode {
+            if let MonitorMode::Process { name: Some(name), .. } = &self.mode {
+                let name = name.clone();
                 self.processes.retain(|p| p.name.contains(name.as_str()));
             }
             // Filter by PID if process mode with pid
@@ -372,6 +537,15 @@ impl App {
         }
     }
 
+    pub fn has_alert_for_tab(&self, tab: SystemTab) -> bool {
+        self.active_alerts.iter().any(|a| match a {
+            Alert::CpuHigh(_) => tab == SystemTab::Cpu,
+            Alert::MemHigh(_) => tab == SystemTab::Memory,
+            Alert::SwapHigh(_) => tab == SystemTab::Memory,
+            Alert::DiskUtilHigh(_, _) => tab == SystemTab::Disk,
+        })
+    }
+
     pub fn filtered_kernel_logs(&self) -> Vec<&collector::kernel_log::KernelLogEntry> {
         self.kernel_logs
             .iter()
@@ -389,6 +563,17 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        // Connection filter editing mode
+        if self.conn_filter_editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.conn_filter_editing = false,
+                KeyCode::Char(c) => { self.conn_filter.push(c); self.conn_scroll = 0; }
+                KeyCode::Backspace => { self.conn_filter.pop(); self.conn_scroll = 0; }
+                _ => {}
+            }
+            return;
+        }
+
         // IRQ filter editing mode
         if self.irq_filter_editing {
             match key.code {
@@ -453,8 +638,9 @@ impl App {
             KeyCode::Char('2') => self.current_tab = SystemTab::Memory,
             KeyCode::Char('3') => self.current_tab = SystemTab::Disk,
             KeyCode::Char('4') => self.current_tab = SystemTab::Network,
-            KeyCode::Char('5') => self.current_tab = SystemTab::Interrupts,
-            KeyCode::Char('6') => self.current_tab = SystemTab::KernelLog,
+            KeyCode::Char('5') => self.current_tab = SystemTab::Connections,
+            KeyCode::Char('6') => self.current_tab = SystemTab::Interrupts,
+            KeyCode::Char('7') => self.current_tab = SystemTab::KernelLog,
 
             // Navigation
             KeyCode::Up => {
@@ -467,6 +653,8 @@ impl App {
                     self.adjust_net_offset();
                 } else if self.current_tab == SystemTab::Interrupts {
                     self.irq_scroll = self.irq_scroll.saturating_sub(1);
+                } else if self.current_tab == SystemTab::Connections {
+                    self.conn_scroll = self.conn_scroll.saturating_sub(1);
                 } else if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
                     self.proc_table_scroll = self.proc_table_scroll.saturating_sub(1);
                 }
@@ -485,6 +673,8 @@ impl App {
                     self.adjust_net_offset();
                 } else if self.current_tab == SystemTab::Interrupts {
                     self.irq_scroll = self.irq_scroll.saturating_add(1);
+                } else if self.current_tab == SystemTab::Connections {
+                    self.conn_scroll = self.conn_scroll.saturating_add(1);
                 } else if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
                     self.proc_table_scroll = self.proc_table_scroll.saturating_add(1);
                 }
@@ -492,6 +682,8 @@ impl App {
             KeyCode::Home => {
                 if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
                     self.proc_table_scroll = 0;
+                } else if self.current_tab == SystemTab::Connections {
+                    self.conn_scroll = 0;
                 }
             }
             KeyCode::End => {
@@ -499,6 +691,8 @@ impl App {
                     self.proc_table_scroll = self.cpu_top_procs.len().saturating_sub(1);
                 } else if self.current_tab == SystemTab::Memory {
                     self.proc_table_scroll = self.mem_top_procs.len().saturating_sub(1);
+                } else if self.current_tab == SystemTab::Connections {
+                    self.conn_scroll = self.tcp_connections.len().saturating_sub(1);
                 }
             }
             KeyCode::PageUp => match self.current_tab {
@@ -514,6 +708,9 @@ impl App {
                 SystemTab::Network => {
                     self.net_selected_iface = self.net_selected_iface.saturating_sub(5);
                     self.adjust_net_offset();
+                }
+                SystemTab::Connections => {
+                    self.conn_scroll = self.conn_scroll.saturating_sub(20);
                 }
                 _ => {}
             },
@@ -533,6 +730,9 @@ impl App {
                             (self.net_selected_iface + 5).min(self.network_data.len() - 1);
                         self.adjust_net_offset();
                     }
+                }
+                SystemTab::Connections => {
+                    self.conn_scroll = self.conn_scroll.saturating_add(20);
                 }
                 _ => {}
             },
@@ -556,6 +756,8 @@ impl App {
                     self.sys_proc_filter_editing = true;
                 } else if self.current_tab == SystemTab::Interrupts {
                     self.irq_filter_editing = true;
+                } else if self.current_tab == SystemTab::Connections {
+                    self.conn_filter_editing = true;
                 }
             }
             KeyCode::Char('l') => {
@@ -582,6 +784,9 @@ impl App {
                 } else if self.current_tab == SystemTab::Interrupts {
                     self.irq_filter.clear();
                     self.irq_scroll = 0;
+                } else if self.current_tab == SystemTab::Connections {
+                    self.conn_filter.clear();
+                    self.conn_scroll = 0;
                 }
             }
             KeyCode::Char('k') => {
@@ -595,6 +800,11 @@ impl App {
                     self.cpu_show_threads = !self.cpu_show_threads;
                 }
             }
+            KeyCode::Char('T') => {
+                if self.current_tab == SystemTab::Cpu {
+                    self.cpu_show_tree = !self.cpu_show_tree;
+                }
+            }
             KeyCode::Left => {
                 match self.current_tab {
                     SystemTab::Cpu | SystemTab::Memory => {
@@ -602,6 +812,9 @@ impl App {
                     }
                     SystemTab::Interrupts => {
                         self.irq_hscroll = self.irq_hscroll.saturating_sub(4);
+                    }
+                    SystemTab::Connections => {
+                        self.conn_hscroll = self.conn_hscroll.saturating_sub(4);
                     }
                     _ => {}
                 }
@@ -613,6 +826,9 @@ impl App {
                     }
                     SystemTab::Interrupts => {
                         self.irq_hscroll = self.irq_hscroll.saturating_add(4);
+                    }
+                    SystemTab::Connections => {
+                        self.conn_hscroll = self.conn_hscroll.saturating_add(4);
                     }
                     _ => {}
                 }
