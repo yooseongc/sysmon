@@ -57,6 +57,7 @@ const HISTORY_LEN: usize = 300; // 5 minutes at 1-second intervals
 
 pub struct App {
     pub mode: MonitorMode,
+    pub interval_secs: f64,
     pub should_quit: bool,
     pub current_tab: SystemTab,
 
@@ -121,9 +122,10 @@ pub enum ProcessSort {
 }
 
 impl App {
-    pub fn new(mode: MonitorMode) -> Self {
+    pub fn new(mode: MonitorMode, interval_ms: u64) -> Self {
         Self {
             mode,
+            interval_secs: interval_ms as f64 / 1000.0,
             should_quit: false,
             current_tab: SystemTab::Cpu,
             cpu_data: collector::cpu::CpuData::default(),
@@ -184,7 +186,7 @@ impl App {
         // CPU
         let raw_cpu = collector::cpu::read_raw()?;
         if let Some(prev) = &self.prev_cpu {
-            self.cpu_data = collector::cpu::calculate(prev, &raw_cpu);
+            self.cpu_data = collector::cpu::calculate(prev, &raw_cpu, self.interval_secs);
             // Push total CPU to history
             if self.cpu_history.is_empty() {
                 self.cpu_history.resize(self.cpu_data.cores.len() + 1, vec![]);
@@ -212,7 +214,7 @@ impl App {
         // Disk
         let raw_disk = collector::disk::read_raw()?;
         if let Some(prev) = &self.prev_disk {
-            self.disk_data = collector::disk::calculate(prev, &raw_disk);
+            self.disk_data = collector::disk::calculate(prev, &raw_disk, self.interval_secs);
             // Update disk history per device
             for d in &self.disk_data {
                 let entry = self.disk_history.iter_mut().find(|(name, _, _)| name == &d.name);
@@ -235,7 +237,7 @@ impl App {
         // Network
         let raw_net = collector::network::read_raw()?;
         if let Some(prev) = &self.prev_network {
-            self.network_data = collector::network::calculate(prev, &raw_net);
+            self.network_data = collector::network::calculate(prev, &raw_net, self.interval_secs);
             // Update network history per interface
             for n in &self.network_data {
                 let entry = self.network_history.iter_mut().find(|(name, _, _)| name == &n.name);
@@ -259,7 +261,7 @@ impl App {
         let raw_irq = collector::interrupts::read_raw()?;
         self.interrupt_num_cpus = raw_irq.num_cpus;
         if let Some(prev) = &self.prev_interrupt {
-            self.interrupt_data = collector::interrupts::calculate(prev, &raw_irq);
+            self.interrupt_data = collector::interrupts::calculate(prev, &raw_irq, self.interval_secs);
         }
         self.prev_interrupt = Some(raw_irq);
 
@@ -281,21 +283,27 @@ impl App {
         // Processes (for CPU and Memory tabs)
         let raw_proc = collector::process::read_raw()?;
         if let Some(prev) = &self.prev_process {
-            let all_procs = collector::process::calculate(prev, &raw_proc);
+            let mut all_procs = collector::process::calculate(prev, &raw_proc, self.interval_secs);
 
-            // Top 100 by CPU
-            let mut cpu_procs = all_procs.clone();
-            cpu_procs.sort_by(|a, b| {
+            // Top 100 by CPU — sort, take top 100, then re-sort remainder for memory
+            all_procs.sort_by(|a, b| {
                 b.cpu_percent.partial_cmp(&a.cpu_percent).unwrap_or(std::cmp::Ordering::Equal)
             });
-            cpu_procs.truncate(100);
+            let cpu_procs: Vec<_> = all_procs.iter().take(100).cloned().collect();
             self.cpu_top_procs = cpu_procs;
 
             // Top 100 by Memory
-            let mut mem_procs = all_procs;
-            mem_procs.sort_by(|a, b| b.rss.cmp(&a.rss));
-            mem_procs.truncate(100);
-            self.mem_top_procs = mem_procs;
+            all_procs.sort_by(|a, b| b.rss.cmp(&a.rss));
+            all_procs.truncate(100);
+            self.mem_top_procs = all_procs;
+
+            // Populate VMA counts only for top 100 procs
+            for p in &mut self.cpu_top_procs {
+                p.vma_count = collector::process::read_vma_count(p.pid);
+            }
+            for p in &mut self.mem_top_procs {
+                p.vma_count = collector::process::read_vma_count(p.pid);
+            }
         }
         self.prev_process = Some(raw_proc);
 
@@ -305,7 +313,7 @@ impl App {
     async fn collect_processes(&mut self) -> Result<()> {
         let raw = collector::process::read_raw()?;
         if let Some(prev) = &self.prev_process {
-            self.processes = collector::process::calculate(prev, &raw);
+            self.processes = collector::process::calculate(prev, &raw, self.interval_secs);
 
             // Filter by name if process mode with name filter
             if let MonitorMode::Process { name: Some(ref name), .. } = self.mode {
@@ -325,6 +333,13 @@ impl App {
                 });
             }
 
+            // Clamp selection after filtering
+            if !self.processes.is_empty() {
+                self.process_selected = self.process_selected.min(self.processes.len() - 1);
+            } else {
+                self.process_selected = 0;
+            }
+
             // Sort
             match self.process_sort {
                 ProcessSort::Cpu => self.processes.sort_by(|a, b| {
@@ -339,12 +354,22 @@ impl App {
         // Also collect system-level CPU/memory for context
         let raw_cpu = collector::cpu::read_raw()?;
         if let Some(prev) = &self.prev_cpu {
-            self.cpu_data = collector::cpu::calculate(prev, &raw_cpu);
+            self.cpu_data = collector::cpu::calculate(prev, &raw_cpu, self.interval_secs);
         }
         self.prev_cpu = Some(raw_cpu);
         self.memory_data = collector::memory::read()?;
 
         Ok(())
+    }
+
+    /// Keep net_table_offset in sync with net_selected_iface (visible window ~10 rows)
+    fn adjust_net_offset(&mut self) {
+        let visible = 10usize; // approximate visible rows in network table
+        if self.net_selected_iface < self.net_table_offset {
+            self.net_table_offset = self.net_selected_iface;
+        } else if self.net_selected_iface >= self.net_table_offset + visible {
+            self.net_table_offset = self.net_selected_iface.saturating_sub(visible - 1);
+        }
     }
 
     pub fn filtered_kernel_logs(&self) -> Vec<&collector::kernel_log::KernelLogEntry> {
@@ -439,6 +464,7 @@ impl App {
                     self.kernel_log_scroll = self.kernel_log_scroll.saturating_sub(1);
                 } else if self.current_tab == SystemTab::Network {
                     self.net_selected_iface = self.net_selected_iface.saturating_sub(1);
+                    self.adjust_net_offset();
                 } else if self.current_tab == SystemTab::Interrupts {
                     self.irq_scroll = self.irq_scroll.saturating_sub(1);
                 } else if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
@@ -456,6 +482,7 @@ impl App {
                 } else if self.current_tab == SystemTab::Network && !self.network_data.is_empty() {
                     self.net_selected_iface =
                         (self.net_selected_iface + 1).min(self.network_data.len() - 1);
+                    self.adjust_net_offset();
                 } else if self.current_tab == SystemTab::Interrupts {
                     self.irq_scroll = self.irq_scroll.saturating_add(1);
                 } else if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
@@ -486,6 +513,7 @@ impl App {
                 }
                 SystemTab::Network => {
                     self.net_selected_iface = self.net_selected_iface.saturating_sub(5);
+                    self.adjust_net_offset();
                 }
                 _ => {}
             },
@@ -503,6 +531,7 @@ impl App {
                     if !self.network_data.is_empty() {
                         self.net_selected_iface =
                             (self.net_selected_iface + 5).min(self.network_data.len() - 1);
+                        self.adjust_net_offset();
                     }
                 }
                 _ => {}

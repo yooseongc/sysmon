@@ -63,7 +63,7 @@ pub fn read_raw() -> Result<Vec<RawDiskData>> {
     Ok(disks)
 }
 
-pub fn calculate(prev: &[RawDiskData], curr: &[RawDiskData]) -> Vec<DiskData> {
+pub fn calculate(prev: &[RawDiskData], curr: &[RawDiskData], interval_secs: f64) -> Vec<DiskData> {
     let mut result = vec![];
     for c in curr {
         if let Some(p) = prev.iter().find(|p| p.name == c.name) {
@@ -75,12 +75,12 @@ pub fn calculate(prev: &[RawDiskData], curr: &[RawDiskData]) -> Vec<DiskData> {
 
             result.push(DiskData {
                 name: c.name.clone(),
-                read_iops: reads,
-                write_iops: writes,
-                read_bytes_per_sec: sectors_r * 512.0,
-                write_bytes_per_sec: sectors_w * 512.0,
+                read_iops: reads / interval_secs,
+                write_iops: writes / interval_secs,
+                read_bytes_per_sec: sectors_r * 512.0 / interval_secs,
+                write_bytes_per_sec: sectors_w * 512.0 / interval_secs,
                 io_in_progress: c.io_in_progress,
-                io_util_percent: (io_ms_delta / 1000.0 * 100.0).min(100.0),
+                io_util_percent: (io_ms_delta / (interval_secs * 1000.0) * 100.0).min(100.0),
             });
         }
     }

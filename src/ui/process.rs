@@ -65,64 +65,66 @@ fn render_table(frame: &mut Frame, app: &App, area: Rect) {
         if s == app.process_sort { " ▼" } else { "" }
     };
 
-    let header = Row::new(vec![
-        Cell::from(format!("PID{}", sort_indicator(ProcessSort::Pid))),
-        Cell::from("Name"),
-        Cell::from("State"),
-        Cell::from(format!("CPU%{}", sort_indicator(ProcessSort::Cpu))),
-        Cell::from(format!("MEM{}", sort_indicator(ProcessSort::Memory))),
-        Cell::from("VIRT"),
-        Cell::from("Threads"),
-    ])
-    .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+    let block = Block::default().borders(Borders::ALL).title(format!(
+        "Processes ({}) [{}/{}]",
+        app.processes.len(),
+        if app.processes.is_empty() { 0 } else { app.process_selected + 1 },
+        app.processes.len(),
+    ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    let rows: Vec<Row> = app
-        .processes
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let style = if i == app.process_selected {
-                Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            let cpu_color = if p.cpu_percent > 80.0 {
-                Color::Red
-            } else if p.cpu_percent > 40.0 {
-                Color::Yellow
-            } else {
-                Color::White
-            };
-            Row::new(vec![
-                Cell::from(format!("{}", p.pid)),
-                Cell::from(p.name.clone()),
-                Cell::from(format!("{}", p.state)),
-                Cell::from(format!("{:.1}", p.cpu_percent))
-                    .style(Style::default().fg(cpu_color)),
-                Cell::from(common::format_kb(p.rss)),
-                Cell::from(common::format_kb(p.vsize)),
-                Cell::from(format!("{}", p.threads)),
-            ])
-            .style(style)
-        })
-        .collect();
+    if inner.height == 0 || inner.width == 0 { return; }
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(8),
-            Constraint::Min(20),
-            Constraint::Length(6),
-            Constraint::Length(8),
-            Constraint::Length(10),
-            Constraint::Length(10),
-            Constraint::Length(8),
-        ],
-    )
-    .header(header)
-    .block(Block::default().borders(Borders::ALL).title("Processes"));
+    // Header
+    let hdr = format!(
+        "{:>7} {:<20} {:>5} {:>7}{} {:>8}{} {:>8} {:>7}",
+        format!("PID{}", sort_indicator(ProcessSort::Pid)),
+        "Name", "State",
+        "CPU%", sort_indicator(ProcessSort::Cpu),
+        "MEM", sort_indicator(ProcessSort::Memory),
+        "VIRT", "Threads",
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(hdr, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
 
-    frame.render_widget(table, area);
+    // Auto-scroll to keep selection visible
+    let max_visible = (inner.height as usize).saturating_sub(1);
+    let sel = app.process_selected;
+    let offset = if max_visible == 0 { 0 }
+        else if sel < max_visible / 2 { 0 }
+        else { sel.saturating_sub(max_visible / 2) };
+
+    let w = inner.width as usize;
+    for (row_idx, (i, p)) in app.processes.iter().enumerate()
+        .skip(offset).take(max_visible).enumerate()
+    {
+        let y = inner.y + 1 + row_idx as u16;
+        let is_sel = i == sel;
+        let cpu_color = if p.cpu_percent > 80.0 { Color::Red }
+            else if p.cpu_percent > 40.0 { Color::Yellow }
+            else { Color::White };
+
+        let line = format!(
+            "{:>7} {:<20} {:>5} {:>7.1} {:>8} {:>8} {:>7}",
+            p.pid, p.name, p.state, p.cpu_percent,
+            common::format_kb(p.rss), common::format_kb(p.vsize), p.threads,
+        );
+        let padded = format!("{:<width$}", line, width = w);
+
+        let style = if is_sel {
+            Style::default().bg(Color::Rgb(40, 40, 80)).fg(Color::White).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(cpu_color)
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(padded, style)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
+
 }
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {

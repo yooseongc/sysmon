@@ -27,9 +27,6 @@ impl CpuTimes {
         self.user + self.nice + self.system + self.idle + self.iowait + self.irq + self.softirq + self.steal
     }
 
-    fn active(&self) -> u64 {
-        self.total() - self.idle - self.iowait
-    }
 }
 
 #[derive(Clone, Default)]
@@ -136,7 +133,7 @@ fn calc_breakdown(prev: &CpuTimes, curr: &CpuTimes) -> CpuBreakdown {
     }
 }
 
-pub fn calculate(prev: &RawCpuData, curr: &RawCpuData) -> CpuData {
+pub fn calculate(prev: &RawCpuData, curr: &RawCpuData, interval_secs: f64) -> CpuData {
     let total_delta = curr.total.total().saturating_sub(prev.total.total());
     if total_delta == 0 {
         return CpuData::default();
@@ -145,20 +142,24 @@ pub fn calculate(prev: &RawCpuData, curr: &RawCpuData) -> CpuData {
     let breakdown = calc_breakdown(&prev.total, &curr.total);
     let total_usage = 100.0 - breakdown.idle - breakdown.iowait;
 
-    let cores = prev
+    let cores = curr
         .cores
         .iter()
-        .zip(curr.cores.iter())
         .enumerate()
-        .map(|(id, (p, c))| {
-            let bd = calc_breakdown(p, c);
-            let usage = 100.0 - bd.idle - bd.iowait;
-            CoreData { id, usage, breakdown: bd }
+        .map(|(id, c)| {
+            if let Some(p) = prev.cores.get(id) {
+                let bd = calc_breakdown(p, c);
+                let usage = 100.0 - bd.idle - bd.iowait;
+                CoreData { id, usage, breakdown: bd }
+            } else {
+                // New core (hotplugged) — no previous data
+                CoreData { id, usage: 0.0, breakdown: CpuBreakdown::default() }
+            }
         })
         .collect();
 
     let context_switches_per_sec =
-        curr.context_switches.saturating_sub(prev.context_switches) as f64;
+        curr.context_switches.saturating_sub(prev.context_switches) as f64 / interval_secs;
 
     let (load_avg_1, load_avg_5, load_avg_15) = read_loadavg().unwrap_or((0.0, 0.0, 0.0));
 

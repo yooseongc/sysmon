@@ -99,18 +99,16 @@ fn parse_stat(pid: u32, content: &str) -> Option<RawProcessData> {
     })
 }
 
-fn read_vma_count(pid: u32) -> u32 {
+pub fn read_vma_count(pid: u32) -> u32 {
     let maps_path = format!("/proc/{pid}/maps");
     fs::read_to_string(&maps_path)
         .map(|c| c.lines().count() as u32)
         .unwrap_or(0)
 }
 
-pub fn calculate(prev: &[RawProcessData], curr: &[RawProcessData]) -> Vec<ProcessData> {
+pub fn calculate(prev: &[RawProcessData], curr: &[RawProcessData], interval_secs: f64) -> Vec<ProcessData> {
     let page_size = 4096u64; // typical page size
     let clock_ticks = 100u64; // typical SC_CLK_TCK
-
-    let interval_ticks = clock_ticks; // ~1 second
 
     curr.iter()
         .map(|c| {
@@ -118,16 +116,13 @@ pub fn calculate(prev: &[RawProcessData], curr: &[RawProcessData]) -> Vec<Proces
                 if let Some(p) = prev.iter().find(|p| p.pid == c.pid) {
                     let utime_delta = c.utime.saturating_sub(p.utime);
                     let stime_delta = c.stime.saturating_sub(p.stime);
-                    let cpu = (utime_delta + stime_delta) as f64 / interval_ticks as f64 * 100.0;
-                    let minflt = c.minflt.saturating_sub(p.minflt) as f64;
-                    let majflt = c.majflt.saturating_sub(p.majflt) as f64;
+                    let cpu = (utime_delta + stime_delta) as f64 / (clock_ticks as f64 * interval_secs) * 100.0;
+                    let minflt = c.minflt.saturating_sub(p.minflt) as f64 / interval_secs;
+                    let majflt = c.majflt.saturating_sub(p.majflt) as f64 / interval_secs;
                     (cpu, minflt, majflt)
                 } else {
                     (0.0, 0.0, 0.0)
                 };
-
-            // VMA count from /proc/[pid]/status (VmPTE lines or maps line count)
-            let vma_count = read_vma_count(c.pid);
 
             ProcessData {
                 pid: c.pid,
@@ -140,7 +135,7 @@ pub fn calculate(prev: &[RawProcessData], curr: &[RawProcessData]) -> Vec<Proces
                 threads: c.num_threads,
                 minflt_per_sec,
                 majflt_per_sec,
-                vma_count,
+                vma_count: 0,
             }
         })
         .collect()

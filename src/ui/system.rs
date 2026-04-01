@@ -134,7 +134,7 @@ fn render_cpu_collapsed(frame: &mut Frame, app: &App, area: Rect) {
     ]);
     frame.render_widget(
         Paragraph::new(legend),
-        Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1),
+        Rect::new(area.x.saturating_add(1), area.y, area.width.saturating_sub(2), 1),
     );
 
     // Single total bar
@@ -182,7 +182,7 @@ fn render_cpu_cores(frame: &mut Frame, app: &App, area: Rect) {
     // Render legend at top-left of the block's border area (y = area.y, x = area.x + 1)
     frame.render_widget(
         Paragraph::new(legend),
-        Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1),
+        Rect::new(area.x.saturating_add(1), area.y, area.width.saturating_sub(2), 1),
     );
 
     let cols = Layout::default()
@@ -195,14 +195,14 @@ fn render_cpu_cores(frame: &mut Frame, app: &App, area: Rect) {
     for (i, core) in app.cpu_data.cores.iter().enumerate() {
         let col_idx = if i < core_rows { 0 } else { 1 };
         let row_idx = if i < core_rows { i } else { i - core_rows };
-        let col_area = cols[col_idx];
+        let Some(col_area) = cols.get(col_idx) else { continue };
         if row_idx as u16 >= col_area.height { continue; }
 
         let mut spans = vec![
             Span::styled(format!("{:>5} ", format!("cpu{}", core.id)), Style::default().fg(Color::DarkGray)),
             Span::raw("["),
         ];
-        spans.extend(htop_cpu_bar(&core.breakdown, bar_width(col_area)));
+        spans.extend(htop_cpu_bar(&core.breakdown, bar_width(*col_area)));
         spans.push(Span::raw(format!("{:5.1}%]", core.usage)));
         frame.render_widget(
             Paragraph::new(Line::from(spans)),
@@ -365,13 +365,14 @@ fn render_disk(frame: &mut Frame, app: &App, area: Rect) {
         for (i, (name, read_hist, write_hist)) in app.disk_history.iter().take(num_disks).enumerate() {
             let row = i / 2;
             let col = i % 2;
+            let Some(row_area) = row_areas.get(row) else { continue };
             let col_areas = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(row_areas[row]);
-            let cell = col_areas[col];
+                .split(*row_area);
+            let Some(cell) = col_areas.get(col) else { continue };
 
-            render_rxtx_box(frame, cell, name, read_hist, write_hist);
+            render_rxtx_box(frame, *cell, name, read_hist, write_hist);
         }
     }
 }
@@ -390,7 +391,7 @@ fn render_network(frame: &mut Frame, app: &App, area: Rect) {
     let ss = &app.socket_summary;
     let has_conntrack = app.conntrack.max > 0;
     let has_nfqueue = !app.nfqueue.is_empty();
-    let info_height = 5 + if has_conntrack { 1 } else { 0 } + app.nfqueue.len() as u16;
+    let info_height = 5 + if has_conntrack { 1 } else { 0 } + app.nfqueue.len().min(10) as u16;
     let num_ifaces = app.network_history.len().min(8);
     let iface_box_height: u16 = 8;
     // 2-column layout: ceil(num_ifaces / 2) rows
@@ -513,13 +514,14 @@ fn render_network(frame: &mut Frame, app: &App, area: Rect) {
         for (i, (name, rx_hist, tx_hist)) in app.network_history.iter().take(num_ifaces).enumerate() {
             let row = i / 2;
             let col = i % 2;
+            let Some(row_area) = row_areas.get(row) else { continue };
             let col_areas = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(row_areas[row]);
-            let cell = col_areas[col];
+                .split(*row_area);
+            let Some(cell) = col_areas.get(col) else { continue };
 
-            render_rxtx_box(frame, cell, name, rx_hist, tx_hist);
+            render_rxtx_box(frame, *cell, name, rx_hist, tx_hist);
         }
     }
 }
@@ -552,20 +554,21 @@ fn render_net_overlay(frame: &mut Frame, stats: &crate::collector::network::Inte
     ];
 
     // Display stats in 2-column layout
-    let half = (stats.stats.len() + 1) / 2;
-    for i in 0..half {
-        let mut spans = vec![];
-        // Left column
-        let (k, v) = &stats.stats[i];
-        spans.push(Span::styled(format!("  {:<30}", k), Style::default().fg(Color::White)));
-        spans.push(Span::styled(format!("{:>14}", v), Style::default().fg(Color::Cyan)));
-        // Right column
-        if let Some((k2, v2)) = stats.stats.get(i + half) {
-            spans.push(Span::raw("    "));
-            spans.push(Span::styled(format!("{:<30}", k2), Style::default().fg(Color::White)));
-            spans.push(Span::styled(format!("{:>14}", v2), Style::default().fg(Color::Cyan)));
+    if !stats.stats.is_empty() {
+        let half = (stats.stats.len() + 1) / 2;
+        for i in 0..half {
+            let mut spans = vec![];
+            if let Some((k, v)) = stats.stats.get(i) {
+                spans.push(Span::styled(format!("  {:<30}", k), Style::default().fg(Color::White)));
+                spans.push(Span::styled(format!("{:>14}", v), Style::default().fg(Color::Cyan)));
+            }
+            if let Some((k2, v2)) = stats.stats.get(i + half) {
+                spans.push(Span::raw("    "));
+                spans.push(Span::styled(format!("{:<30}", k2), Style::default().fg(Color::White)));
+                spans.push(Span::styled(format!("{:>14}", v2), Style::default().fg(Color::Cyan)));
+            }
+            lines.push(Line::from(spans));
         }
-        lines.push(Line::from(spans));
     }
 
     let paragraph = Paragraph::new(lines)
@@ -737,7 +740,8 @@ fn render_sparkline_chart(
     color: Color,
     max_val: f64,
 ) {
-    let scaled: Vec<u64> = data.iter().map(|v| (v / max_val * 100.0).clamp(0.0, 100.0) as u64).collect();
+    let safe_max = if max_val > 0.0 { max_val } else { 1.0 };
+    let scaled: Vec<u64> = data.iter().map(|v| (v / safe_max * 100.0).clamp(0.0, 100.0) as u64).collect();
     let current = data.last().copied().unwrap_or(0.0);
     let spark = Sparkline::default()
         .block(Block::default().borders(Borders::ALL).title(format!(
@@ -871,7 +875,7 @@ fn render_rxtx_box(frame: &mut Frame, area: Rect, name: &str, in_hist: &[f64], o
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(inner);
 
-    let in_max = in_hist.iter().cloned().fold(1.0_f64, f64::max);
+    let in_max = in_hist.iter().cloned().fold(0.0_f64, f64::max).max(1.0);
     let in_data: Vec<u64> = in_hist.iter().map(|v| (v / in_max * 100.0) as u64).collect();
     frame.render_widget(
         Sparkline::default()
@@ -884,7 +888,7 @@ fn render_rxtx_box(frame: &mut Frame, area: Rect, name: &str, in_hist: &[f64], o
         spark_areas[0],
     );
 
-    let out_max = out_hist.iter().cloned().fold(1.0_f64, f64::max);
+    let out_max = out_hist.iter().cloned().fold(0.0_f64, f64::max).max(1.0);
     let out_data: Vec<u64> = out_hist.iter().map(|v| (v / out_max * 100.0) as u64).collect();
     frame.render_widget(
         Sparkline::default()

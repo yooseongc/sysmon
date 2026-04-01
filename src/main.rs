@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     // Run app
-    let mut app = App::new(mode);
+    let mut app = App::new(mode, cli.interval);
     let event_handler = EventHandler::new(cli.interval);
     let result = run_app(&mut terminal, &mut app, &event_handler).await;
 

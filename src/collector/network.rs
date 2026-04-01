@@ -65,16 +65,16 @@ pub fn read_raw() -> Result<Vec<RawNetworkData>> {
     Ok(interfaces)
 }
 
-pub fn calculate(prev: &[RawNetworkData], curr: &[RawNetworkData]) -> Vec<NetworkData> {
+pub fn calculate(prev: &[RawNetworkData], curr: &[RawNetworkData], interval_secs: f64) -> Vec<NetworkData> {
     let mut result = vec![];
     for c in curr {
         if let Some(p) = prev.iter().find(|p| p.name == c.name) {
             result.push(NetworkData {
                 name: c.name.clone(),
-                rx_bytes_per_sec: c.rx_bytes.saturating_sub(p.rx_bytes) as f64,
-                tx_bytes_per_sec: c.tx_bytes.saturating_sub(p.tx_bytes) as f64,
-                rx_packets_per_sec: c.rx_packets.saturating_sub(p.rx_packets) as f64,
-                tx_packets_per_sec: c.tx_packets.saturating_sub(p.tx_packets) as f64,
+                rx_bytes_per_sec: c.rx_bytes.saturating_sub(p.rx_bytes) as f64 / interval_secs,
+                tx_bytes_per_sec: c.tx_bytes.saturating_sub(p.tx_bytes) as f64 / interval_secs,
+                rx_packets_per_sec: c.rx_packets.saturating_sub(p.rx_packets) as f64 / interval_secs,
+                tx_packets_per_sec: c.tx_packets.saturating_sub(p.tx_packets) as f64 / interval_secs,
                 rx_errors: c.rx_errors,
                 tx_errors: c.tx_errors,
                 rx_drops: c.rx_drops,

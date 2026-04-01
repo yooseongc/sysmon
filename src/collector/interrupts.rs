@@ -60,13 +60,13 @@ pub fn read_raw() -> Result<RawInterruptData> {
     Ok(RawInterruptData { irqs, num_cpus })
 }
 
-pub fn calculate(prev: &RawInterruptData, curr: &RawInterruptData) -> Vec<InterruptData> {
+pub fn calculate(prev: &RawInterruptData, curr: &RawInterruptData, interval_secs: f64) -> Vec<InterruptData> {
     let mut result = vec![];
 
     for c in &curr.irqs {
         let per_cpu_per_sec: Vec<f64> = if let Some(p) = prev.irqs.iter().find(|p| p.irq == c.irq) {
             c.counts.iter().zip(p.counts.iter())
-                .map(|(cc, pp)| cc.saturating_sub(*pp) as f64)
+                .map(|(cc, pp)| cc.saturating_sub(*pp) as f64 / interval_secs)
                 .collect()
         } else {
             vec![0.0; c.counts.len()]

@@ -23,17 +23,6 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
-    pub const ALL: [LogLevel; 8] = [
-        LogLevel::Emergency,
-        LogLevel::Alert,
-        LogLevel::Critical,
-        LogLevel::Error,
-        LogLevel::Warning,
-        LogLevel::Notice,
-        LogLevel::Info,
-        LogLevel::Debug,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             LogLevel::Emergency => "EMERG",
@@ -60,8 +49,24 @@ pub fn read() -> Result<Vec<KernelLogEntry>> {
         .or_else(|_| Command::new("dmesg").output());
 
     let Ok(output) = output else {
-        return Ok(vec![]);
+        return Ok(vec![KernelLogEntry {
+            timestamp: String::new(),
+            facility: String::new(),
+            level: LogLevel::Warning,
+            service: String::from("sysmon"),
+            message: String::from("dmesg unavailable (permission denied or not found)"),
+        }]);
     };
+
+    if !output.status.success() && output.stdout.is_empty() {
+        return Ok(vec![KernelLogEntry {
+            timestamp: String::new(),
+            facility: String::new(),
+            level: LogLevel::Warning,
+            service: String::from("sysmon"),
+            message: format!("dmesg exited with status {}", output.status),
+        }]);
+    }
 
     let content = String::from_utf8_lossy(&output.stdout);
     let mut entries = vec![];
@@ -177,9 +182,13 @@ fn extract_service(msg: &str) -> (String, String) {
 
 fn format_timestamp(ts: &str) -> String {
     // ISO format: "2026-04-01T12:00:00,000000+09:00" → "2026-04-01 12:00:00"
-    if ts.contains('T') && ts.len() >= 19 {
-        return ts[..10].to_string() + " " + &ts[11..19];
+    if let Some(t_pos) = ts.find('T') {
+        if ts.len() >= t_pos + 9 {
+            let date = &ts[..t_pos];
+            let time = &ts[t_pos + 1..t_pos + 9];
+            return format!("{date} {time}");
+        }
     }
-    // ctime format: "Tue Apr  1 12:00:00 2026" — keep as-is but trim
+    // ctime format or unknown — keep as-is
     ts.to_string()
 }
