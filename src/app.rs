@@ -1,0 +1,603 @@
+use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::collector;
+use crate::collector::kernel_log::LogLevel;
+
+#[derive(Clone)]
+pub enum MonitorMode {
+    System,
+    Process { pid: Option<u32>, name: Option<String> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SystemTab {
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+    Interrupts,
+    KernelLog,
+}
+
+impl SystemTab {
+    pub const ALL: [SystemTab; 6] = [
+        SystemTab::Cpu,
+        SystemTab::Memory,
+        SystemTab::Disk,
+        SystemTab::Network,
+        SystemTab::Interrupts,
+        SystemTab::KernelLog,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SystemTab::Cpu => "CPU",
+            SystemTab::Memory => "Memory",
+            SystemTab::Disk => "Disk I/O",
+            SystemTab::Network => "Network",
+            SystemTab::Interrupts => "IRQ",
+            SystemTab::KernelLog => "Kernel Log",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            SystemTab::Cpu => 0,
+            SystemTab::Memory => 1,
+            SystemTab::Disk => 2,
+            SystemTab::Network => 3,
+            SystemTab::Interrupts => 4,
+            SystemTab::KernelLog => 5,
+        }
+    }
+}
+
+const HISTORY_LEN: usize = 300; // 5 minutes at 1-second intervals
+
+pub struct App {
+    pub mode: MonitorMode,
+    pub should_quit: bool,
+    pub current_tab: SystemTab,
+
+    // System mode data
+    pub cpu_data: collector::cpu::CpuData,
+    pub cpu_history: Vec<Vec<f64>>,
+    pub cpu_show_threads: bool,
+    pub cpu_top_procs: Vec<collector::process::ProcessData>,
+    pub proc_table_scroll: usize,
+    pub proc_table_hscroll: usize,
+    pub sys_proc_filter: String,
+    pub sys_proc_filter_editing: bool,
+    pub hide_kernel_procs: bool,
+    pub memory_data: collector::memory::MemoryData,
+    pub memory_history: Vec<f64>,
+    pub disk_data: Vec<collector::disk::DiskData>,
+    /// Per-device history: device_name → (read_bytes_history, write_bytes_history)
+    pub disk_history: Vec<(String, Vec<f64>, Vec<f64>)>,
+    pub network_data: Vec<collector::network::NetworkData>,
+    /// Per-interface history: iface_name → (rx_bytes_history, tx_bytes_history)
+    pub network_history: Vec<(String, Vec<f64>, Vec<f64>)>,
+    pub conntrack: collector::network::ConntrackInfo,
+    pub nfqueue: Vec<collector::network::NfqueueInfo>,
+    pub socket_summary: collector::network::SocketSummary,
+    pub net_selected_iface: usize,
+    pub net_table_offset: usize,
+    pub net_show_overlay: bool,
+    pub net_iface_stats: Option<collector::network::InterfaceStats>,
+    pub mem_top_procs: Vec<collector::process::ProcessData>,
+    pub interrupt_data: Vec<collector::interrupts::InterruptData>,
+    pub interrupt_num_cpus: usize,
+    pub irq_scroll: usize,
+    pub irq_hscroll: usize,
+    pub irq_filter: String,
+    pub irq_filter_editing: bool,
+    pub kernel_logs: Vec<collector::kernel_log::KernelLogEntry>,
+    pub kernel_log_scroll: u16,
+    pub kernel_log_min_level: LogLevel,
+    pub kernel_log_filter: String,
+    pub kernel_log_filter_editing: bool,
+
+    // Process mode data
+    pub processes: Vec<collector::process::ProcessData>,
+    pub process_sort: ProcessSort,
+    pub process_selected: usize,
+    pub process_filter: String,
+    pub filter_editing: bool,
+
+    // Internal state for delta calculations
+    prev_cpu: Option<collector::cpu::RawCpuData>,
+    prev_disk: Option<Vec<collector::disk::RawDiskData>>,
+    prev_network: Option<Vec<collector::network::RawNetworkData>>,
+    prev_process: Option<Vec<collector::process::RawProcessData>>,
+    prev_interrupt: Option<collector::interrupts::RawInterruptData>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProcessSort {
+    Cpu,
+    Memory,
+    Pid,
+}
+
+impl App {
+    pub fn new(mode: MonitorMode) -> Self {
+        Self {
+            mode,
+            should_quit: false,
+            current_tab: SystemTab::Cpu,
+            cpu_data: collector::cpu::CpuData::default(),
+            cpu_history: vec![],
+            cpu_show_threads: false,
+            cpu_top_procs: vec![],
+            proc_table_scroll: 0,
+            proc_table_hscroll: 0,
+            sys_proc_filter: String::new(),
+            sys_proc_filter_editing: false,
+            hide_kernel_procs: false,
+            memory_data: collector::memory::MemoryData::default(),
+            memory_history: vec![],
+            disk_data: vec![],
+            disk_history: vec![],
+            network_data: vec![],
+            network_history: vec![],
+            conntrack: collector::network::ConntrackInfo::default(),
+            nfqueue: vec![],
+            socket_summary: collector::network::SocketSummary::default(),
+            net_selected_iface: 0,
+            net_table_offset: 0,
+            net_show_overlay: false,
+            net_iface_stats: None,
+            mem_top_procs: vec![],
+            interrupt_data: vec![],
+            interrupt_num_cpus: 0,
+            irq_scroll: 0,
+            irq_hscroll: 0,
+            irq_filter: String::new(),
+            irq_filter_editing: false,
+            kernel_logs: vec![],
+            kernel_log_scroll: 0,
+            kernel_log_min_level: LogLevel::Debug,
+            kernel_log_filter: String::new(),
+            kernel_log_filter_editing: false,
+            processes: vec![],
+            process_sort: ProcessSort::Cpu,
+            process_selected: 0,
+            process_filter: String::new(),
+            filter_editing: false,
+            prev_cpu: None,
+            prev_disk: None,
+            prev_network: None,
+            prev_process: None,
+            prev_interrupt: None,
+        }
+    }
+
+    pub async fn on_tick(&mut self) -> Result<()> {
+        match &self.mode {
+            MonitorMode::System => self.collect_system().await,
+            MonitorMode::Process { .. } => self.collect_processes().await,
+        }
+    }
+
+    async fn collect_system(&mut self) -> Result<()> {
+        // CPU
+        let raw_cpu = collector::cpu::read_raw()?;
+        if let Some(prev) = &self.prev_cpu {
+            self.cpu_data = collector::cpu::calculate(prev, &raw_cpu);
+            // Push total CPU to history
+            if self.cpu_history.is_empty() {
+                self.cpu_history.resize(self.cpu_data.cores.len() + 1, vec![]);
+            }
+            self.cpu_history[0].push(self.cpu_data.total_usage);
+            if self.cpu_history[0].len() > HISTORY_LEN {
+                self.cpu_history[0].remove(0);
+            }
+            for (i, core) in self.cpu_data.cores.iter().enumerate() {
+                self.cpu_history[i + 1].push(core.usage);
+                if self.cpu_history[i + 1].len() > HISTORY_LEN {
+                    self.cpu_history[i + 1].remove(0);
+                }
+            }
+        }
+        self.prev_cpu = Some(raw_cpu);
+
+        // Memory
+        self.memory_data = collector::memory::read()?;
+        self.memory_history.push(self.memory_data.used_percent);
+        if self.memory_history.len() > HISTORY_LEN {
+            self.memory_history.remove(0);
+        }
+
+        // Disk
+        let raw_disk = collector::disk::read_raw()?;
+        if let Some(prev) = &self.prev_disk {
+            self.disk_data = collector::disk::calculate(prev, &raw_disk);
+            // Update disk history per device
+            for d in &self.disk_data {
+                let entry = self.disk_history.iter_mut().find(|(name, _, _)| name == &d.name);
+                if let Some((_, read_hist, write_hist)) = entry {
+                    read_hist.push(d.read_bytes_per_sec);
+                    if read_hist.len() > HISTORY_LEN { read_hist.remove(0); }
+                    write_hist.push(d.write_bytes_per_sec);
+                    if write_hist.len() > HISTORY_LEN { write_hist.remove(0); }
+                } else {
+                    self.disk_history.push((
+                        d.name.clone(),
+                        vec![d.read_bytes_per_sec],
+                        vec![d.write_bytes_per_sec],
+                    ));
+                }
+            }
+        }
+        self.prev_disk = Some(raw_disk);
+
+        // Network
+        let raw_net = collector::network::read_raw()?;
+        if let Some(prev) = &self.prev_network {
+            self.network_data = collector::network::calculate(prev, &raw_net);
+            // Update network history per interface
+            for n in &self.network_data {
+                let entry = self.network_history.iter_mut().find(|(name, _, _)| name == &n.name);
+                if let Some((_, rx_hist, tx_hist)) = entry {
+                    rx_hist.push(n.rx_bytes_per_sec);
+                    if rx_hist.len() > HISTORY_LEN { rx_hist.remove(0); }
+                    tx_hist.push(n.tx_bytes_per_sec);
+                    if tx_hist.len() > HISTORY_LEN { tx_hist.remove(0); }
+                } else {
+                    self.network_history.push((
+                        n.name.clone(),
+                        vec![n.rx_bytes_per_sec],
+                        vec![n.tx_bytes_per_sec],
+                    ));
+                }
+            }
+        }
+        self.prev_network = Some(raw_net);
+
+        // Interrupts
+        let raw_irq = collector::interrupts::read_raw()?;
+        self.interrupt_num_cpus = raw_irq.num_cpus;
+        if let Some(prev) = &self.prev_interrupt {
+            self.interrupt_data = collector::interrupts::calculate(prev, &raw_irq);
+        }
+        self.prev_interrupt = Some(raw_irq);
+
+        // Conntrack, nfqueue, socket summary
+        self.conntrack = collector::network::read_conntrack();
+        self.nfqueue = collector::network::read_nfqueue();
+        self.socket_summary = collector::network::read_socket_summary();
+
+        // Interface stats overlay
+        if self.net_show_overlay {
+            if let Some(iface) = self.network_data.get(self.net_selected_iface) {
+                self.net_iface_stats = collector::network::read_interface_stats(&iface.name);
+            }
+        }
+
+        // Kernel Log
+        self.kernel_logs = collector::kernel_log::read()?;
+
+        // Processes (for CPU and Memory tabs)
+        let raw_proc = collector::process::read_raw()?;
+        if let Some(prev) = &self.prev_process {
+            let all_procs = collector::process::calculate(prev, &raw_proc);
+
+            // Top 100 by CPU
+            let mut cpu_procs = all_procs.clone();
+            cpu_procs.sort_by(|a, b| {
+                b.cpu_percent.partial_cmp(&a.cpu_percent).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            cpu_procs.truncate(100);
+            self.cpu_top_procs = cpu_procs;
+
+            // Top 100 by Memory
+            let mut mem_procs = all_procs;
+            mem_procs.sort_by(|a, b| b.rss.cmp(&a.rss));
+            mem_procs.truncate(100);
+            self.mem_top_procs = mem_procs;
+        }
+        self.prev_process = Some(raw_proc);
+
+        Ok(())
+    }
+
+    async fn collect_processes(&mut self) -> Result<()> {
+        let raw = collector::process::read_raw()?;
+        if let Some(prev) = &self.prev_process {
+            self.processes = collector::process::calculate(prev, &raw);
+
+            // Filter by name if process mode with name filter
+            if let MonitorMode::Process { name: Some(ref name), .. } = self.mode {
+                self.processes.retain(|p| p.name.contains(name.as_str()));
+            }
+            // Filter by PID if process mode with pid
+            if let MonitorMode::Process { pid: Some(pid), .. } = self.mode {
+                self.processes.retain(|p| p.pid == pid);
+            }
+
+            // Apply user filter
+            if !self.process_filter.is_empty() {
+                let filter = self.process_filter.to_lowercase();
+                self.processes.retain(|p| {
+                    p.name.to_lowercase().contains(&filter)
+                        || p.pid.to_string().contains(&filter)
+                });
+            }
+
+            // Sort
+            match self.process_sort {
+                ProcessSort::Cpu => self.processes.sort_by(|a, b| {
+                    b.cpu_percent.partial_cmp(&a.cpu_percent).unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                ProcessSort::Memory => self.processes.sort_by(|a, b| b.rss.cmp(&a.rss)),
+                ProcessSort::Pid => self.processes.sort_by(|a, b| a.pid.cmp(&b.pid)),
+            }
+        }
+        self.prev_process = Some(raw);
+
+        // Also collect system-level CPU/memory for context
+        let raw_cpu = collector::cpu::read_raw()?;
+        if let Some(prev) = &self.prev_cpu {
+            self.cpu_data = collector::cpu::calculate(prev, &raw_cpu);
+        }
+        self.prev_cpu = Some(raw_cpu);
+        self.memory_data = collector::memory::read()?;
+
+        Ok(())
+    }
+
+    pub fn filtered_kernel_logs(&self) -> Vec<&collector::kernel_log::KernelLogEntry> {
+        self.kernel_logs
+            .iter()
+            .filter(|e| e.level <= self.kernel_log_min_level)
+            .filter(|e| {
+                if self.kernel_log_filter.is_empty() {
+                    return true;
+                }
+                let f = self.kernel_log_filter.to_lowercase();
+                e.service.to_lowercase().contains(&f)
+                    || e.message.to_lowercase().contains(&f)
+                    || e.facility.to_lowercase().contains(&f)
+            })
+            .collect()
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        // IRQ filter editing mode
+        if self.irq_filter_editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.irq_filter_editing = false,
+                KeyCode::Char(c) => { self.irq_filter.push(c); self.irq_scroll = 0; }
+                KeyCode::Backspace => { self.irq_filter.pop(); self.irq_scroll = 0; }
+                _ => {}
+            }
+            return;
+        }
+
+        // System proc filter editing mode (CPU/Memory tabs)
+        if self.sys_proc_filter_editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.sys_proc_filter_editing = false,
+                KeyCode::Char(c) => { self.sys_proc_filter.push(c); self.proc_table_scroll = 0; }
+                KeyCode::Backspace => { self.sys_proc_filter.pop(); self.proc_table_scroll = 0; }
+                _ => {}
+            }
+            return;
+        }
+
+        // Kernel log filter editing mode
+        if self.kernel_log_filter_editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.kernel_log_filter_editing = false,
+                KeyCode::Char(c) => self.kernel_log_filter.push(c),
+                KeyCode::Backspace => { self.kernel_log_filter.pop(); }
+                _ => {}
+            }
+            return;
+        }
+
+        // Process filter editing mode
+        if self.filter_editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.filter_editing = false,
+                KeyCode::Char(c) => self.process_filter.push(c),
+                KeyCode::Backspace => { self.process_filter.pop(); }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true;
+            }
+            // Tab switching
+            KeyCode::Tab => {
+                let idx = self.current_tab.index();
+                let next = (idx + 1) % SystemTab::ALL.len();
+                self.current_tab = SystemTab::ALL[next];
+            }
+            KeyCode::BackTab => {
+                let idx = self.current_tab.index();
+                let prev = if idx == 0 { SystemTab::ALL.len() - 1 } else { idx - 1 };
+                self.current_tab = SystemTab::ALL[prev];
+            }
+            KeyCode::Char('1') => self.current_tab = SystemTab::Cpu,
+            KeyCode::Char('2') => self.current_tab = SystemTab::Memory,
+            KeyCode::Char('3') => self.current_tab = SystemTab::Disk,
+            KeyCode::Char('4') => self.current_tab = SystemTab::Network,
+            KeyCode::Char('5') => self.current_tab = SystemTab::Interrupts,
+            KeyCode::Char('6') => self.current_tab = SystemTab::KernelLog,
+
+            // Navigation
+            KeyCode::Up => {
+                if matches!(self.mode, MonitorMode::Process { .. }) {
+                    self.process_selected = self.process_selected.saturating_sub(1);
+                } else if self.current_tab == SystemTab::KernelLog {
+                    self.kernel_log_scroll = self.kernel_log_scroll.saturating_sub(1);
+                } else if self.current_tab == SystemTab::Network {
+                    self.net_selected_iface = self.net_selected_iface.saturating_sub(1);
+                } else if self.current_tab == SystemTab::Interrupts {
+                    self.irq_scroll = self.irq_scroll.saturating_sub(1);
+                } else if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
+                    self.proc_table_scroll = self.proc_table_scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if matches!(self.mode, MonitorMode::Process { .. }) {
+                    if !self.processes.is_empty() {
+                        self.process_selected =
+                            (self.process_selected + 1).min(self.processes.len() - 1);
+                    }
+                } else if self.current_tab == SystemTab::KernelLog {
+                    self.kernel_log_scroll = self.kernel_log_scroll.saturating_add(1);
+                } else if self.current_tab == SystemTab::Network && !self.network_data.is_empty() {
+                    self.net_selected_iface =
+                        (self.net_selected_iface + 1).min(self.network_data.len() - 1);
+                } else if self.current_tab == SystemTab::Interrupts {
+                    self.irq_scroll = self.irq_scroll.saturating_add(1);
+                } else if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
+                    self.proc_table_scroll = self.proc_table_scroll.saturating_add(1);
+                }
+            }
+            KeyCode::Home => {
+                if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
+                    self.proc_table_scroll = 0;
+                }
+            }
+            KeyCode::End => {
+                if self.current_tab == SystemTab::Cpu {
+                    self.proc_table_scroll = self.cpu_top_procs.len().saturating_sub(1);
+                } else if self.current_tab == SystemTab::Memory {
+                    self.proc_table_scroll = self.mem_top_procs.len().saturating_sub(1);
+                }
+            }
+            KeyCode::PageUp => match self.current_tab {
+                SystemTab::Cpu | SystemTab::Memory => {
+                    self.proc_table_scroll = self.proc_table_scroll.saturating_sub(20);
+                }
+                SystemTab::KernelLog => {
+                    self.kernel_log_scroll = self.kernel_log_scroll.saturating_sub(20);
+                }
+                SystemTab::Interrupts => {
+                    self.irq_scroll = self.irq_scroll.saturating_sub(20);
+                }
+                SystemTab::Network => {
+                    self.net_selected_iface = self.net_selected_iface.saturating_sub(5);
+                }
+                _ => {}
+            },
+            KeyCode::PageDown => match self.current_tab {
+                SystemTab::Cpu | SystemTab::Memory => {
+                    self.proc_table_scroll = self.proc_table_scroll.saturating_add(20);
+                }
+                SystemTab::KernelLog => {
+                    self.kernel_log_scroll = self.kernel_log_scroll.saturating_add(20);
+                }
+                SystemTab::Interrupts => {
+                    self.irq_scroll = self.irq_scroll.saturating_add(20);
+                }
+                SystemTab::Network => {
+                    if !self.network_data.is_empty() {
+                        self.net_selected_iface =
+                            (self.net_selected_iface + 5).min(self.network_data.len() - 1);
+                    }
+                }
+                _ => {}
+            },
+            KeyCode::Enter => {
+                if self.current_tab == SystemTab::Network {
+                    self.net_show_overlay = !self.net_show_overlay;
+                    if self.net_show_overlay {
+                        if let Some(iface) = self.network_data.get(self.net_selected_iface) {
+                            self.net_iface_stats =
+                                collector::network::read_interface_stats(&iface.name);
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('/') => {
+                if matches!(self.mode, MonitorMode::Process { .. }) {
+                    self.filter_editing = true;
+                } else if self.current_tab == SystemTab::KernelLog {
+                    self.kernel_log_filter_editing = true;
+                } else if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
+                    self.sys_proc_filter_editing = true;
+                } else if self.current_tab == SystemTab::Interrupts {
+                    self.irq_filter_editing = true;
+                }
+            }
+            KeyCode::Char('l') => {
+                if self.current_tab == SystemTab::KernelLog {
+                    // Cycle min level: Debug → Info → Notice → Warning → Error → Critical → Debug
+                    self.kernel_log_min_level = match self.kernel_log_min_level {
+                        LogLevel::Debug => LogLevel::Info,
+                        LogLevel::Info => LogLevel::Notice,
+                        LogLevel::Notice => LogLevel::Warning,
+                        LogLevel::Warning => LogLevel::Error,
+                        LogLevel::Error => LogLevel::Critical,
+                        _ => LogLevel::Debug,
+                    };
+                    self.kernel_log_scroll = 0;
+                }
+            }
+            KeyCode::Char('c') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.current_tab == SystemTab::KernelLog {
+                    self.kernel_log_filter.clear();
+                    self.kernel_log_scroll = 0;
+                } else if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
+                    self.sys_proc_filter.clear();
+                    self.proc_table_scroll = 0;
+                } else if self.current_tab == SystemTab::Interrupts {
+                    self.irq_filter.clear();
+                    self.irq_scroll = 0;
+                }
+            }
+            KeyCode::Char('k') => {
+                if self.current_tab == SystemTab::Cpu || self.current_tab == SystemTab::Memory {
+                    self.hide_kernel_procs = !self.hide_kernel_procs;
+                    self.proc_table_scroll = 0;
+                }
+            }
+            KeyCode::Char('t') => {
+                if self.current_tab == SystemTab::Cpu {
+                    self.cpu_show_threads = !self.cpu_show_threads;
+                }
+            }
+            KeyCode::Left => {
+                match self.current_tab {
+                    SystemTab::Cpu | SystemTab::Memory => {
+                        self.proc_table_hscroll = self.proc_table_hscroll.saturating_sub(4);
+                    }
+                    SystemTab::Interrupts => {
+                        self.irq_hscroll = self.irq_hscroll.saturating_sub(4);
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Right => {
+                match self.current_tab {
+                    SystemTab::Cpu | SystemTab::Memory => {
+                        self.proc_table_hscroll = self.proc_table_hscroll.saturating_add(4);
+                    }
+                    SystemTab::Interrupts => {
+                        self.irq_hscroll = self.irq_hscroll.saturating_add(4);
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Char('s') => {
+                if matches!(self.mode, MonitorMode::Process { .. }) {
+                    self.process_sort = match self.process_sort {
+                        ProcessSort::Cpu => ProcessSort::Memory,
+                        ProcessSort::Memory => ProcessSort::Pid,
+                        ProcessSort::Pid => ProcessSort::Cpu,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+}

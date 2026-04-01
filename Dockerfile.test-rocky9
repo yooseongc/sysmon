@@ -1,0 +1,6 @@
+FROM rockylinux:9
+
+COPY output/sysmon /usr/local/bin/sysmon
+RUN chmod +x /usr/local/bin/sysmon
+
+CMD ["sysmon", "--help"]
